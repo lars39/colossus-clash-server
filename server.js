@@ -7,6 +7,13 @@
 // authoritative simulation and the bots). Every other player sends inputs;
 // the host broadcasts all inputs each tick plus periodic corrections. This
 // server never simulates, it only matches players and relays messages.
+//
+// Ranked: quick matches with humans on both sides change each player's rating
+// (Elo). Ratings live in memory, are saved to RATINGS_FILE, and each player
+// also keeps a signed copy in their browser so ratings survive a server
+// restart on hosts without a persistent disk (set RANK_SECRET for that).
+// Rejoin: a player who drops out of a match keeps their slot (a bot fills in)
+// and can take it back. If the host drops, another player becomes the host.
 import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -27,6 +34,14 @@ export const MODES = {
 };
 const ARENAS = ['neon', 'harbor', 'volcano', 'arctic', 'desert', 'jungle', 'lunar', 'storm', 'wasteland'];
 const KAIJU = ['magmadon', 'toxigon', 'gravok', 'glacior', 'ironclad', 'megalith', 'voltwyrm', 'lumora', 'pyrrhex', 'thornback', 'scorvenx', 'krakara'];
+// RANK_SECRET signs the rating copies kept in players' browsers. On Render the
+// service id (visible only to its owner) is a stable fallback across restarts.
+const RANK_SECRET = process.env.RANK_SECRET
+  || (process.env.RENDER_SERVICE_ID && crypto.createHash('sha256').update(`colossus-rank|${process.env.RENDER_SERVICE_ID}`).digest('hex'))
+  || crypto.randomBytes(24).toString('hex');
+const RATINGS_FILE = process.env.RATINGS_FILE || path.join(here, 'ratings.json');
+export const START_RATING = 1200;
+export const TIERS = [[0, 'Bronze'], [1100, 'Silver'], [1250, 'Gold'], [1400, 'Platinum'], [1550, 'Diamond'], [1700, 'Titan']];
 const size = (m) => MODES[m].teams * MODES[m].per;
 
 // ------------------------------------------------------------------ websocket
@@ -105,6 +120,115 @@ const queues = Object.fromEntries(Object.keys(MODES).map((m) => [m, []]));
 const rooms = new Map(); // code -> room
 let nextId = 1;
 
+// ------------------------------------------------------------------ ratings
+const ratings = new Map(); // pid -> { pid, name, kaiju, r, w, l, at }
+try {
+  for (const rec of JSON.parse(fs.readFileSync(RATINGS_FILE, 'utf8'))) if (rec?.pid) ratings.set(rec.pid, rec);
+} catch { /* no saved ratings yet */ }
+let saveTimer = null;
+function saveRatings() {
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    fs.writeFile(RATINGS_FILE, JSON.stringify([...ratings.values()]), () => {});
+  }, 1000);
+  saveTimer.unref?.();
+}
+export const tierOf = (r) => TIERS.filter(([min]) => r >= min).pop()[1];
+const sig = (c) => crypto.createHmac('sha256', RANK_SECRET).update(`${c.pid}|${c.r}|${c.w}|${c.l}`).digest('hex').slice(0, 32);
+const card = (rec) => ({ pid: rec.pid, r: rec.r, w: rec.w, l: rec.l, sig: sig(rec) });
+const pub = (rec) => ({ name: rec.name, kaiju: rec.kaiju, rating: rec.r, tier: tierOf(rec.r), wins: rec.w, losses: rec.l });
+function rankOf(p) {
+  let rec = ratings.get(p.pid);
+  if (!rec) { rec = { pid: p.pid, name: p.name, kaiju: p.kaiju, r: START_RATING, w: 0, l: 0, at: Date.now() }; ratings.set(p.pid, rec); }
+  return rec;
+}
+/** A browser's signed copy of its rating, used when the server lost its own copy (or has an older one). */
+function restoreCard(pid, c) {
+  if (!c || c.pid !== pid || typeof c.sig !== 'string' || c.sig !== sig({ pid, r: c.r | 0, w: c.w | 0, l: c.l | 0 })) return;
+  const cur = ratings.get(pid);
+  if (cur && cur.w + cur.l >= (c.w | 0) + (c.l | 0)) return;
+  ratings.set(pid, { pid, name: cur?.name || 'Kaiju', kaiju: cur?.kaiju || 'magmadon', r: c.r | 0, w: c.w | 0, l: c.l | 0, at: Date.now() });
+}
+export function leaderboard(n = 50) {
+  return [...ratings.values()].filter((r) => r.w + r.l > 0).sort((a, b) => b.r - a.r || b.w - a.w).slice(0, n).map((r, i) => ({ place: i + 1, ...pub(r) }));
+}
+function placeOf(pid) {
+  const rec = ratings.get(pid);
+  if (!rec || rec.w + rec.l === 0) return null;
+  return [...ratings.values()].filter((r) => r.w + r.l > 0 && r.r > rec.r).length + 1;
+}
+
+/**
+ * Elo for one finished match. sides: [{ team, pids: [...] }], winTeam (-1 = draw).
+ * Team modes compare each team's average rating; free-for-all scores the
+ * winner against every other player. Returns { pid: delta }.
+ */
+export function rateMatch(sides, winTeam, ffa, get = (pid) => ratings.get(pid)?.r ?? START_RATING) {
+  const K = 32;
+  const avg = (s) => s.pids.reduce((t, pid) => t + get(pid), 0) / s.pids.length;
+  const exp = (a, b) => 1 / (1 + 10 ** ((b - a) / 400));
+  const out = {};
+  if (!ffa) {
+    for (const s of sides) {
+      const opp = sides.filter((o) => o !== s);
+      const ra = avg(s), rb = opp.reduce((t, o) => t + avg(o), 0) / opp.length;
+      const score = winTeam < 0 ? 0.5 : s.team === winTeam ? 1 : 0;
+      const d = Math.round(K * (score - exp(ra, rb)));
+      for (const pid of s.pids) out[pid] = d;
+    }
+  } else {
+    const w = sides.find((s) => s.team === winTeam);
+    for (const s of sides) out[s.pids[0]] = 0;
+    if (w) {
+      const k = K / Math.max(1, sides.length - 1) * 1.5;
+      for (const s of sides) {
+        if (s === w) continue;
+        const e = exp(avg(w), avg(s));
+        const d = Math.round(k * (1 - e));
+        out[w.pids[0]] += d;
+        out[s.pids[0]] -= d;
+      }
+    }
+  }
+  return out;
+}
+
+function finishMatch(r, winTeam) {
+  const mt = r?.match;
+  if (!mt || mt.rated) return;
+  mt.rated = true;
+  if (r.private) return; // friendly rooms are unranked
+  const byTeam = new Map();
+  for (const s of mt.slots) if (s.pid) { if (!byTeam.has(s.team)) byTeam.set(s.team, []); byTeam.get(s.team).push(s.pid); }
+  if (byTeam.size < 2) return; // only bots on the other side: no rating change
+  const sides = [...byTeam].map(([team, pids]) => ({ team, pids }));
+  const deltas = rateMatch(sides, winTeam, mt.mode === 'ffa');
+  for (const s of mt.slots) {
+    if (!s.pid || !(s.pid in deltas)) continue;
+    const rec = ratings.get(s.pid) || { pid: s.pid, name: s.name, kaiju: s.kaiju, r: START_RATING, w: 0, l: 0 };
+    rec.r = Math.max(0, rec.r + deltas[s.pid]);
+    if (winTeam >= 0) { if (s.team === winTeam) rec.w++; else rec.l++; }
+    rec.name = s.name; rec.kaiju = s.kaiju; rec.at = Date.now();
+    ratings.set(s.pid, rec);
+    s.player?.ws.send({ t: 'rated', delta: deltas[s.pid], rank: { ...pub(rec), place: placeOf(s.pid) }, card: card(rec) });
+  }
+  saveRatings();
+  console.log(`[ranked] ${mt.mode} ${r.code}: ${mt.slots.filter((s) => s.pid).map((s) => `${s.name} ${deltas[s.pid] >= 0 ? '+' : ''}${deltas[s.pid]}`).join(', ')}`);
+}
+
+/** A match this player dropped out of and can take back. */
+function rejoinable(p) {
+  if (!p.pid) return null;
+  for (const r of rooms.values()) {
+    const mt = r.match;
+    if (!mt) continue;
+    const s = mt.slots.find((sl) => sl.pid === p.pid && (!sl.player || (sl.player !== p && !sl.player.ws.open)));
+    if (s) return { r, s };
+  }
+  return null;
+}
+
 const clean = (s, n = 16) => String(s || '').replace(/[^\w .\-]/g, '').trim().slice(0, n);
 const pick = (a) => a[Math.floor(Math.random() * a.length)];
 
@@ -138,17 +262,25 @@ function leaveRoom(p) {
   p.room = null;
   r.members = r.members.filter((m) => m !== p);
   if (r.match) {
-    const slot = r.match.slots.find((s) => s.player === p);
-    if (slot) slot.player = null;
-    if (slot && slot.index === r.match.host) {
-      for (const m of r.members) m.ws.send({ t: 'hostLeft' });
-      r.match = null;
+    const mt = r.match;
+    const slot = mt.slots.find((s) => s.player === p);
+    if (slot) { slot.player = null; slot.away = true; }
+    if (slot && slot.index === mt.host) {
+      // hand the match to another player (their browser has the full simulation)
+      const next = mt.slots.find((s) => s.player && s.player.ws.open);
+      if (!next) { r.match = null; }
+      else {
+        mt.host = next.index;
+        mt.hostP = next.player;
+        const away = mt.slots.filter((s) => !s.bot && !s.player).map((s) => s.index);
+        for (const m of r.members) if (mt.slots.some((s) => s.player === m)) m.ws.send({ t: 'newHost', host: next.index, away });
+      }
     } else if (slot) {
       r.match.hostP?.ws.send({ t: 'left', slot: slot.index });
       for (const m of r.members) if (m !== r.match.hostP) m.ws.send({ t: 'left', slot: slot.index, quiet: true });
     }
   }
-  if (!r.members.length) rooms.delete(r.code);
+  if (!r.members.length) { rooms.delete(r.code); r.match = null; }
   else if (r.private) {
     if (r.owner === p) r.owner = r.members[0];
     lobbyUpdate(r);
@@ -170,17 +302,23 @@ function startMatch(mode, list, r = null) {
   for (let i = 0; i < total; i++) {
     const team = mode === 'ffa' ? i : i % M.teams; // alternate so teammates spread round the ring
     const p = list[i] || null;
-    slots.push({ index: i, team, player: p, name: p ? p.name : `CPU ${i + 1}`, kaiju: p ? p.kaiju : pick(KAIJU), skin: p ? p.skin : 0, bot: !p });
+    slots.push({ index: i, team, player: p, pid: p?.pid || null, name: p ? p.name : `CPU ${i + 1}`, kaiju: p ? p.kaiju : pick(KAIJU), skin: p ? p.skin : 0, bot: !p });
   }
   const host = slots.find((s) => s.player).index;
   room.match = { mode, slots, host, hostP: slots[host].player, arena: pick(ARENAS), seed: Math.floor(Math.random() * 1e9) };
   for (const p of list) { p.room = room; leaveQueue(p); }
   const roster = slots.map((s) => ({ index: s.index, team: s.team, name: s.name, kaiju: s.kaiju, skin: s.skin, bot: s.bot, id: s.player?.id ?? null }));
+  Object.assign(room.match, { roster, label: M.label, rounds: M.rounds, ranked: !room.private });
   for (const s of slots) {
     if (!s.player) continue;
-    s.player.ws.send({ t: 'match', mode, label: M.label, rounds: M.rounds, arena: room.match.arena, seed: room.match.seed, you: s.index, host, roster, code: room.code });
+    s.player.ws.send(matchMsg(room, s.index));
   }
   console.log(`[match] ${M.label} ${room.code} on ${room.match.arena}: ${list.map((p) => p.name).join(', ')} + ${total - list.length} bots`);
+}
+
+function matchMsg(room, you, rejoin = false) {
+  const mt = room.match;
+  return { t: 'match', mode: mt.mode, label: mt.label, rounds: mt.rounds, arena: mt.arena, seed: mt.seed, you, host: mt.host, roster: mt.roster, code: room.code, ranked: mt.ranked, rejoin };
 }
 
 function matchmake() {
@@ -206,7 +344,40 @@ function handle(p, m) {
       p.name = clean(m.name) || p.name;
       p.kaiju = KAIJU.includes(m.kaiju) ? m.kaiju : p.kaiju;
       p.skin = Math.max(0, Math.min(2, m.skin | 0));
-      p.ws.send({ ...stats(), t: 'welcome', id: p.id, name: p.name, modes: Object.fromEntries(Object.entries(MODES).map(([k, v]) => [k, { label: v.label, size: size(k) }])) });
+      if (!p.pid) p.pid = /^[a-z0-9]{12,40}$/i.test(m.pid || '') ? m.pid : crypto.randomBytes(12).toString('hex');
+      restoreCard(p.pid, m.card);
+      {
+        const rec = rankOf(p);
+        rec.name = p.name; rec.kaiju = p.kaiju;
+        const back = rejoinable(p);
+        p.ws.send({
+          ...stats(), t: 'welcome', id: p.id, pid: p.pid, name: p.name,
+          modes: Object.fromEntries(Object.entries(MODES).map(([k, v]) => [k, { label: v.label, size: size(k) }])),
+          rank: { ...pub(rec), place: placeOf(p.pid) }, card: card(rec),
+          rejoin: back ? { code: back.r.code, mode: back.r.match.mode, label: back.r.match.label } : null,
+        });
+      }
+      break;
+    case 'rejoin': {
+      const back = rejoinable(p);
+      if (!back) { p.ws.send({ t: 'error', msg: 'That match is over' }); p.ws.send({ t: 'rejoinGone' }); return; }
+      const { r, s } = back;
+      const old = s.player;
+      if (old && old !== p) { leaveRoom(old); old.ws.close(); }
+      if (p.room !== r) { leaveQueue(p); leaveRoom(p); }
+      const mt = r.match;
+      if (!mt) { p.ws.send({ t: 'error', msg: 'That match is over' }); return; }
+      s.player = p; s.away = false;
+      if (!r.members.includes(p)) r.members.push(p);
+      p.room = r;
+      p.ws.send(matchMsg(r, s.index, true));
+      mt.hostP?.ws.send({ t: 'rejoined', slot: s.index });
+      for (const o of r.members) if (o !== p && o !== mt.hostP) o.ws.send({ t: 'rejoined', slot: s.index, quiet: true });
+      console.log(`[rejoin] ${p.name} back in ${r.code} slot ${s.index}`);
+      break;
+    }
+    case 'leaderboard':
+      p.ws.send({ t: 'leaderboard', top: leaderboard(50), you: p.pid ? { ...pub(rankOf(p)), place: placeOf(p.pid) } : null });
       break;
     case 'queue':
       if (!MODES[m.mode] || p.room?.match) return;
@@ -267,7 +438,8 @@ function handle(p, m) {
       if (!mt || mt.hostP !== p) return;
       const s = JSON.stringify(m);
       for (const o of p.room.members) if (o !== p && mt.slots.some((sl) => sl.player === o)) o.ws.send(s);
-      if (m.t === 'ev' && m.e?.some?.((e) => e[0] === 'over')) setTimeout(() => endMatch(p.room), 200);
+      const over = m.e?.find?.((e) => e[0] === 'over');
+      if (over) { const r = p.room; finishMatch(r, +over[1]); setTimeout(() => endMatch(r), 200); }
       break;
     }
     case 'ping': p.ws.send({ t: 'pong', at: m.at }); break;
@@ -277,6 +449,7 @@ function handle(p, m) {
 
 function endMatch(r) {
   if (!r?.match) return;
+  if (!r.match.rated) finishMatch(r, -1);
   r.match = null;
   if (!r.private) {
     for (const m of r.members) m.room = null;
@@ -288,6 +461,7 @@ function endMatch(r) {
 export function createServer() {
   const server = http.createServer((req, res) => {
     const url = (req.url || '/').split('?')[0];
+    if (url === '/leaderboard') { res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' }); res.end(JSON.stringify(leaderboard(100))); return; }
     if (url === '/health') { res.writeHead(200, { 'content-type': 'application/json', 'access-control-allow-origin': '*' }); res.end(JSON.stringify(stats())); return; }
     if (url === '/' || url === '/index.html') {
       fs.readFile(GAME_FILE, (err, data) => {
@@ -308,7 +482,7 @@ export function createServer() {
     if (!(req.url || '').startsWith('/ws')) { socket.destroy(); return; }
     const ws = accept(req, socket);
     if (!ws) return;
-    const p = { id: nextId++, ws, name: `Kaiju${Math.floor(Math.random() * 900 + 100)}`, kaiju: pick(KAIJU), skin: 0, room: null, queued: null };
+    const p = { id: nextId++, pid: null, ws, name: `Kaiju${Math.floor(Math.random() * 900 + 100)}`, kaiju: pick(KAIJU), skin: 0, room: null, queued: null };
     players.set(p.id, p);
     ws.onmessage = (m) => handle(p, m);
     ws.onclose = () => { leaveQueue(p); leaveRoom(p); players.delete(p.id); };
