@@ -33,6 +33,7 @@ export const MODES = {
   ffa: { teams: 8, per: 1, rounds: 1, label: 'Free-for-all', min: 2, fillTo: 6 },
 };
 const ARENAS = ['neon', 'harbor', 'volcano', 'arctic', 'desert', 'jungle', 'lunar', 'storm', 'wasteland'];
+const BIG_ARENAS = ['colosseum', 'crater', 'mesa']; // built for 4v4 and free-for-all
 const KAIJU = ['magmadon', 'toxigon', 'gravok', 'glacior', 'ironclad', 'megalith', 'voltwyrm', 'lumora', 'pyrrhex', 'thornback', 'scorvenx', 'krakara'];
 // RANK_SECRET signs the rating copies kept in players' browsers. On Render the
 // service id (visible only to its owner) is a stable fallback across restarts.
@@ -305,7 +306,8 @@ function startMatch(mode, list, r = null) {
     slots.push({ index: i, team, player: p, pid: p?.pid || null, name: p ? p.name : `CPU ${i + 1}`, kaiju: p ? p.kaiju : pick(KAIJU), skin: p ? p.skin : 0, bot: !p });
   }
   const host = slots.find((s) => s.player).index;
-  room.match = { mode, slots, host, hostP: slots[host].player, arena: pick(ARENAS), seed: Math.floor(Math.random() * 1e9) };
+  const big = mode === 'quads' || mode === 'ffa' || total > 4;
+  room.match = { mode, slots, host, hostP: slots[host].player, arena: big && Math.random() < 0.6 ? pick(BIG_ARENAS) : pick([...ARENAS, ...BIG_ARENAS]), seed: Math.floor(Math.random() * 1e9) };
   for (const p of list) { p.room = room; leaveQueue(p); }
   const roster = slots.map((s) => ({ index: s.index, team: s.team, name: s.name, kaiju: s.kaiju, skin: s.skin, bot: s.bot, id: s.player?.id ?? null }));
   Object.assign(room.match, { roster, label: M.label, rounds: M.rounds, ranked: !room.private });
